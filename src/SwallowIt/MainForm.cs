@@ -27,15 +27,19 @@ public sealed class MainForm : Form
     private ToolStripMenuItem _showAllMenuItem = null!;
     private ToolStripMenuItem _hideAllMenuItem = null!;
     private ToolStripMenuItem _autoStartMenuItem = null!;
+    private NoticeLevelMenu _noticeLevelMenu = null!;
 
     private readonly Font _linkFont = new("Microsoft YaHei UI", 9F);
     private readonly Font _linkHoverFont = new("Microsoft YaHei UI", 9F, FontStyle.Underline);
 
+    private NoticeLevel _noticeLevel;
     private HoverTarget? _hoveredLink;
     private bool _allowClose;
 
-    public MainForm(IReadOnlyList<ServiceEntry> entries)
+    public MainForm(IReadOnlyList<ServiceEntry> entries, NoticeLevel noticeLevel)
     {
+        _noticeLevel = noticeLevel;
+
         Text = WindowTitle;
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(780, 500);
@@ -131,6 +135,8 @@ public sealed class MainForm : Form
     public event Action? RemoveGoneRequested;
 
     public event Action<ServiceEntry>? RenameCommitted;
+
+    public event Action<NoticeLevel>? NoticeLevelChanged;
 
     public void PrepareForExit()
     {
@@ -235,6 +241,24 @@ public sealed class MainForm : Form
         _noticeLabel.ForeColor = isWarning ? Color.FromArgb(191, 90, 24) : Color.FromArgb(80, 92, 104);
         _noticeLabel.Visible = hasNotice;
         _hintLabel.Visible = !hasNotice;
+    }
+
+    public void SetNoticeLevel(NoticeLevel level)
+    {
+        _noticeLevel = level;
+        _noticeLevelMenu.Refresh();
+    }
+
+    private void OnNoticeLevelSelected(NoticeLevel level)
+    {
+        if (_noticeLevel == level)
+        {
+            return;
+        }
+
+        _noticeLevel = level;
+        _noticeLevelMenu.Refresh();
+        NoticeLevelChanged?.Invoke(level);
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
@@ -433,6 +457,8 @@ public sealed class MainForm : Form
         };
         _autoStartMenuItem.Click += OnAutoStartClicked;
 
+        _noticeLevelMenu = new NoticeLevelMenu(() => _noticeLevel, OnNoticeLevelSelected);
+
         var exitMenuItem = new ToolStripMenuItem("退出(&X)", null, (_, _) => ExitRequested?.Invoke())
         {
             ShortcutKeys = Keys.Control | Keys.Q
@@ -444,6 +470,7 @@ public sealed class MainForm : Form
             collectMenuItem,
             new ToolStripSeparator(),
             _autoStartMenuItem,
+            _noticeLevelMenu,
             new ToolStripSeparator(),
             exitMenuItem
         ]);

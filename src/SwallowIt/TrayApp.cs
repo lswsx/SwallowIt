@@ -8,6 +8,7 @@ internal sealed class TrayApp : ApplicationContext
     private const string AppTitle = SwallowIt.MainForm.WindowTitle;
 
     private readonly EntryStore _store = new();
+    private readonly AppSettings _settings = AppSettings.Load();
     private readonly List<ServiceEntry> _entries;
     private readonly MainForm _mainForm;
     private readonly NotifyIcon _trayIcon;
@@ -17,6 +18,7 @@ internal sealed class TrayApp : ApplicationContext
     private ToolStripMenuItem _autoStartTrayItem = null!;
     private ToolStripMenuItem _showAllTrayItem = null!;
     private ToolStripMenuItem _hideAllTrayItem = null!;
+    private NoticeLevelMenu _noticeLevelTrayMenu = null!;
 
     private bool _allowExit;
     private bool _pickInProgress;
@@ -37,7 +39,7 @@ internal sealed class TrayApp : ApplicationContext
         PrepareEntries();
 
         _appIcon = AppIcon.Create();
-        _mainForm = new MainForm(_entries)
+        _mainForm = new MainForm(_entries, _settings.Level)
         {
             Icon = _appIcon
         };
@@ -94,6 +96,7 @@ internal sealed class TrayApp : ApplicationContext
         _mainForm.RemoveEntryRequested += RemoveEntry;
         _mainForm.RemoveGoneRequested += RemoveGone;
         _mainForm.RenameCommitted += OnRenameCommitted;
+        _mainForm.NoticeLevelChanged += OnNoticeLevelSelected;
     }
 
     private ContextMenuStrip BuildTrayMenu()
@@ -117,6 +120,8 @@ internal sealed class TrayApp : ApplicationContext
         };
         _autoStartTrayItem.Click += OnAutoStartTrayClicked;
 
+        _noticeLevelTrayMenu = new NoticeLevelMenu(() => _settings.Level, OnNoticeLevelSelected);
+
         var exitItem = new ToolStripMenuItem("退出");
         exitItem.Click += (_, _) => ExitApplication();
 
@@ -130,6 +135,7 @@ internal sealed class TrayApp : ApplicationContext
             _hideAllTrayItem,
             new ToolStripSeparator(),
             _autoStartTrayItem,
+            _noticeLevelTrayMenu,
             new ToolStripSeparator(),
             exitItem
         ]);
@@ -787,6 +793,18 @@ internal sealed class TrayApp : ApplicationContext
         TrySave($"重命名「{entry.Name}」");
     }
 
+    private void OnNoticeLevelSelected(NoticeLevel level)
+    {
+        if (_settings.Level != level)
+        {
+            _settings.Level = level;
+            _settings.Save();
+        }
+
+        _mainForm.SetNoticeLevel(level);
+        _noticeLevelTrayMenu.Refresh();
+    }
+
     private void OnAutoStartTrayClicked(object? sender, EventArgs e)
     {
         var enabled = _autoStartTrayItem.Checked;
@@ -900,6 +918,12 @@ internal sealed class TrayApp : ApplicationContext
             return;
         }
 
+        if (_settings.Level == NoticeLevel.None
+            || (_settings.Level == NoticeLevel.Important && icon == ToolTipIcon.Info))
+        {
+            return;
+        }
+
         _trayIcon.BalloonTipTitle = "SwallowIt";
         _trayIcon.BalloonTipText = text;
         _trayIcon.BalloonTipIcon = icon;
@@ -908,12 +932,29 @@ internal sealed class TrayApp : ApplicationContext
 
     private void ShowWarning(string text)
     {
+        if (_settings.Level == NoticeLevel.None)
+        {
+            ShowNotice(text, isWarning: true);
+            return;
+        }
+
         ShowMessage(text, MessageBoxIcon.Warning);
     }
 
     private void ShowInfo(string text)
     {
+        if (_settings.Level != NoticeLevel.All)
+        {
+            ShowNotice(text);
+            return;
+        }
+
         ShowMessage(text, MessageBoxIcon.Information);
+    }
+
+    private void ShowNotice(string text, bool isWarning = false)
+    {
+        _mainForm.SetNotice(text, isWarning);
     }
 
     private void ShowMessage(string text, MessageBoxIcon icon)
