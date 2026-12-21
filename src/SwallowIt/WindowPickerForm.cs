@@ -28,6 +28,7 @@ internal sealed class WindowPickerForm : Form
     private Point _lastCursor;
     private bool _hasCursorSample;
     private bool _leftButtonDown;
+    private DateTime _lastRenderErrorLog = DateTime.MinValue;
 
     public WindowPickerForm()
     {
@@ -279,6 +280,25 @@ internal sealed class WindowPickerForm : Form
         _hintFont = new Font("Microsoft YaHei UI", 12F * _scale, FontStyle.Bold, GraphicsUnit.Point);
     }
 
+    private static float MeasureWidth(Graphics graphics, string text, Font font)
+    {
+        try
+        {
+            return graphics.MeasureString(text, font).Width;
+        }
+        catch (Exception)
+        {
+            // 中文按全角、其余按半角估算，宁可略宽也不要因测量失败而崩溃。
+            var width = 0F;
+            foreach (var c in text)
+            {
+                width += c > 0x7F ? font.SizeInPoints * 1.35F : font.SizeInPoints * 0.72F;
+            }
+
+            return width * 96F / 72F;
+        }
+    }
+
     private IntPtr FindWindowUnderPoint(Point point)
     {
         var window = NativeMethods.GetTopWindow(IntPtr.Zero);
@@ -339,30 +359,43 @@ internal sealed class WindowPickerForm : Form
             return;
         }
 
-        using var bitmap = new Bitmap(Width, Height, PixelFormat.Format32bppArgb);
-        using (var graphics = Graphics.FromImage(bitmap))
+        try
         {
-            graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            graphics.Clear(Color.Transparent);
-
-            var hole = GetHoleBounds();
-            DrawDimming(graphics, hole);
-
-            if (!hole.IsEmpty)
+            using var bitmap = new Bitmap(Width, Height, PixelFormat.Format32bppArgb);
+            using (var graphics = Graphics.FromImage(bitmap))
             {
-                DrawSelectionFrame(graphics, hole);
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                graphics.Clear(Color.Transparent);
+
+                var hole = GetHoleBounds();
+                DrawDimming(graphics, hole);
+
+                if (!hole.IsEmpty)
+                {
+                    DrawSelectionFrame(graphics, hole);
+                }
+
+                DrawHint(graphics);
+
+                if (!hole.IsEmpty)
+                {
+                    DrawWindowLabel(graphics, hole);
+                }
             }
 
-            DrawHint(graphics);
-
-            if (!hole.IsEmpty)
+            UploadLayeredBitmap(bitmap);
+        }
+        catch (Exception exception)
+        {
+            // 选择器是临时工具，绘制失败只跳过这一帧，绝不能让整个收纳流程崩溃。
+            // 5 秒内只记一次，避免 timer 每 35ms 刷屏日志。
+            if (DateTime.Now - _lastRenderErrorLog > TimeSpan.FromSeconds(5))
             {
-                DrawWindowLabel(graphics, hole);
+                _lastRenderErrorLog = DateTime.Now;
+                AppLog.Write("窗口选择器绘制失败（已跳过该帧）", exception);
             }
         }
-
-        UploadLayeredBitmap(bitmap);
     }
 
     private Rectangle GetHoleBounds()
@@ -432,11 +465,13 @@ internal sealed class WindowPickerForm : Form
         var maxWidth = Math.Min(Width - 16F * _scale, 680F * _scale);
         var maxTextWidth = Math.Max(40F, maxWidth - paddingX * 2);
 
-        if (graphics.MeasureString(text, _badgeFont).Width > maxTextWidth)
+        // 某些窗口标题含特殊字符时 GDI+ MeasureString 会抛 ExternalException，
+        // 测量失败就按保守的字符宽度估算，保证标签仍能画出来。
+        if (MeasureWidth(graphics, text, _badgeFont) > maxTextWidth)
         {
             const string ellipsis = "…";
             while (text.Length > 1
-                   && graphics.MeasureString(text + ellipsis, _badgeFont).Width > maxTextWidth)
+                   && MeasureWidth(graphics, text + ellipsis, _badgeFont) > maxTextWidth)
             {
                 text = text[..^1];
             }
@@ -491,7 +526,8 @@ internal sealed class WindowPickerForm : Form
         }
 
         const string hint = "点击选择要收纳的窗口    按 Esc 键或右键取消";
-        var textSize = graphics.MeasureString(hint, _hintFont);
+        var hintWidth = MeasureWidth(graphics, hint, _hintFont);
+        var textSize = new SizeF(hintWidth, _hintFont.GetHeight(graphics));
         var paddingX = 20F * _scale;
         var paddingY = 9F * _scale;
         var pillWidth = textSize.Width + paddingX * 2;

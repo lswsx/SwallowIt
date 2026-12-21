@@ -17,6 +17,8 @@ public sealed class MainForm : Form
     private Button _collectButton = null!;
     private Button _showButton = null!;
     private Button _hideButton = null!;
+    private Button _restartAdminButton = null!;
+    private ToolStripMenuItem _restartAdminMenuItem = null!;
     private Button _removeButton = null!;
     private Button _showAllButton = null!;
     private Button _removeGoneButton = null!;
@@ -123,6 +125,8 @@ public sealed class MainForm : Form
     public event Action? HideAllRequested;
 
     public event Action? ExitRequested;
+
+    public event Action? RestartElevatedRequested;
 
     public event Action? HiddenToTray;
 
@@ -231,6 +235,21 @@ public sealed class MainForm : Form
     public void RefreshSummary()
     {
         UpdateSummary();
+    }
+
+    public void SetElevationState(bool runningElevated)
+    {
+        if (_restartAdminButton is not null)
+        {
+            _restartAdminButton.Enabled = !runningElevated;
+            _restartAdminButton.Text = runningElevated ? "已是管理员" : "以管理员重启";
+        }
+
+        if (_restartAdminMenuItem is not null)
+        {
+            _restartAdminMenuItem.Enabled = !runningElevated;
+            _restartAdminMenuItem.Text = runningElevated ? "已是管理员权限" : "以管理员身份重启(&E)";
+        }
     }
 
     public void SetNotice(string? text, bool isWarning = false)
@@ -459,6 +478,9 @@ public sealed class MainForm : Form
 
         _noticeLevelMenu = new NoticeLevelMenu(() => _noticeLevel, OnNoticeLevelSelected);
 
+        _restartAdminMenuItem = new ToolStripMenuItem(
+            "以管理员身份重启(&E)", null, (_, _) => RestartElevatedRequested?.Invoke());
+
         var exitMenuItem = new ToolStripMenuItem("退出(&X)", null, (_, _) => ExitRequested?.Invoke())
         {
             ShortcutKeys = Keys.Control | Keys.Q
@@ -472,6 +494,7 @@ public sealed class MainForm : Form
             _autoStartMenuItem,
             _noticeLevelMenu,
             new ToolStripSeparator(),
+            _restartAdminMenuItem,
             exitMenuItem
         ]);
         fileMenu.DropDownOpening += (_, _) => _autoStartMenuItem.Checked = AutoStart.IsEnabled();
@@ -602,6 +625,11 @@ public sealed class MainForm : Form
         _removeGoneButton.Anchor = AnchorStyles.Right;
         _removeGoneButton.Click += (_, _) => RemoveGoneRequested?.Invoke();
 
+        _restartAdminButton = CreateButton("以管理员重启");
+        _restartAdminButton.Width = 108;
+        _restartAdminButton.Anchor = AnchorStyles.Right;
+        _restartAdminButton.Click += (_, _) => RestartElevatedRequested?.Invoke();
+
         var batchFlow = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -612,6 +640,7 @@ public sealed class MainForm : Form
         };
         batchFlow.Controls.Add(_removeGoneButton);
         batchFlow.Controls.Add(_showAllButton);
+        batchFlow.Controls.Add(_restartAdminButton);
 
         var layout = new TableLayoutPanel
         {
@@ -622,7 +651,7 @@ public sealed class MainForm : Form
             Padding = new Padding(0)
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 208F));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 328F));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
         layout.Controls.Add(flow, 0, 0);
         layout.Controls.Add(batchFlow, 1, 0);
@@ -1112,7 +1141,7 @@ public sealed class MainForm : Form
     private void ShowAbout()
     {
         AppDialog.ShowInfo(this,
-            "SwallowIt 0.1.2\n" +
+            "SwallowIt 0.1.3\n" +
             "作者：小李同学32q\n\n" +
             "把本地服务窗口收进托盘面板、命名，并在需要时恢复。\n" +
             "不会启动、停止或重启服务，也不会结束窗口背后的进程。\n\n" +

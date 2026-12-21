@@ -71,6 +71,75 @@ internal static class WindowTools
         }
     }
 
+    // 返回进程的完整性级别 RID：0x1000=Low, 0x2000=Medium, 0x3000=High, 0x4000=System；失败返回 -1。
+    public static int GetIntegrityLevel(int processId)
+    {
+        var processHandle = NativeMethods.OpenProcess(
+            NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
+        if (processHandle == IntPtr.Zero)
+        {
+            return -1;
+        }
+
+        try
+        {
+            if (!NativeMethods.OpenProcessToken(processHandle, NativeMethods.TOKEN_QUERY, out var tokenHandle))
+            {
+                return -1;
+            }
+
+            try
+            {
+                NativeMethods.GetTokenInformation(
+                    tokenHandle, NativeMethods.TokenIntegrityLevel, IntPtr.Zero, 0, out var length);
+                if (length <= 0)
+                {
+                    return -1;
+                }
+
+                var buffer = Marshal.AllocHGlobal(length);
+                try
+                {
+                    if (!NativeMethods.GetTokenInformation(
+                            tokenHandle, NativeMethods.TokenIntegrityLevel, buffer, length, out _))
+                    {
+                        return -1;
+                    }
+
+                    var label = Marshal.PtrToStructure<NativeMethods.TOKEN_MANDATORY_LABEL>(buffer);
+                    var count = Marshal.ReadByte(NativeMethods.GetSidSubAuthorityCount(label.Label.Sid));
+                    if (count == 0)
+                    {
+                        return -1;
+                    }
+
+                    return Marshal.ReadInt32(
+                        NativeMethods.GetSidSubAuthority(label.Label.Sid, (uint)(count - 1)));
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+            finally
+            {
+                NativeMethods.CloseHandle(tokenHandle);
+            }
+        }
+        finally
+        {
+            NativeMethods.CloseHandle(processHandle);
+        }
+    }
+
+    // UIPI：低完整性级别进程无法向高完整性级别窗口发送消息（ShowWindow 会静默失败）。
+    public static bool IsElevationBlocked(int targetProcessId)
+    {
+        var self = GetIntegrityLevel(Environment.ProcessId);
+        var target = GetIntegrityLevel(targetProcessId);
+        return self >= 0 && target > self;
+    }
+
     public static bool IsShellWindow(string className)
     {
         return ShellWindowClasses.Contains(className);

@@ -16,6 +16,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly System.Windows.Forms.Timer _stateTimer;
 
     private ToolStripMenuItem _autoStartTrayItem = null!;
+    private ToolStripMenuItem _restartAdminTrayItem = null!;
     private ToolStripMenuItem _showAllTrayItem = null!;
     private ToolStripMenuItem _hideAllTrayItem = null!;
     private NoticeLevelMenu _noticeLevelTrayMenu = null!;
@@ -25,9 +26,15 @@ internal sealed class TrayApp : ApplicationContext
     private bool _trayTipShown;
     private string? _startupNotice;
     private bool _startupNoticeIsWarning;
+    private bool _skipRestoreOnStartup;
+    private IntPtr _retryHandle;
+    private bool _elevatedRestartDone;
 
-    public TrayApp(bool startHidden)
+    public TrayApp(bool startHidden, bool elevatedRestart = false, IntPtr retryHandle = default)
     {
+        _skipRestoreOnStartup = elevatedRestart;
+        _retryHandle = retryHandle;
+
         var loadedEntries = _store.Load(out var loadWarning);
         _entries = loadedEntries;
 
@@ -82,6 +89,71 @@ internal sealed class TrayApp : ApplicationContext
         {
             ShowBalloon(_startupNotice, _startupNoticeIsWarning ? ToolTipIcon.Warning : ToolTipIcon.Info);
         }
+
+        _mainForm.SetElevationState(WindowTools.GetIntegrityLevel(Environment.ProcessId) >= 0x3000);
+
+        // 提权重启后会带上未完成的窗口句柄，等界面就绪后自动重试收纳。
+        if (_retryHandle != IntPtr.Zero && elevatedRestart)
+        {
+            var retryTimer = new System.Windows.Forms.Timer { Interval = 600 };
+            retryTimer.Tick += (_, _) =>
+            {
+                retryTimer.Stop();
+                retryTimer.Dispose();
+                if (_elevatedRestartDone)
+                {
+                    return;
+                }
+
+                _elevatedRestartDone = true;
+                RetryCollectAfterElevation(_retryHandle);
+            };
+            retryTimer.Start();
+        }
+    }
+
+    private void RetryCollectAfterElevation(IntPtr handle)
+    {
+        if (!NativeMethods.IsWindow(handle))
+        {
+            ShowCriticalWarning("提权成功，但刚才的窗口已经不存在了，请重新收纳。");
+            return;
+        }
+
+        ShowPanel();
+        ShowBalloon("已获得管理员权限，正在重新收纳刚才的窗口。", ToolTipIcon.Info);
+        AddTarget(handle);
+    }
+
+    // 提权重启：请求 UAC 启动管理员实例，把当前未完成的窗口句柄带过去，然后干净退出旧实例。
+    // 注意不能走 ExitApplication——那会恢复所有隐藏窗口，提权重启应当保持它们隐藏。
+    private void RequestElevationAndRetry(IntPtr retryWindow)
+    {
+        if (WindowTools.GetIntegrityLevel(Environment.ProcessId) >= 0x3000)
+        {
+            ShowInfo("SwallowIt 已经以管理员权限运行，无需提权。");
+            return;
+        }
+
+        var args = "--elevated --autostart";
+        if (retryWindow != IntPtr.Zero)
+        {
+            args += $" --retry-hwnd={retryWindow.ToInt64()}";
+        }
+
+        if (!Program.ReleaseAndStartElevated(args))
+        {
+            ShowCriticalWarning(
+                "无法启动管理员权限的 SwallowIt。\n\n" +
+                "如果你在 UAC 提示中点了「否」，请右键 SwallowIt →「以管理员身份运行」后重试。");
+            return;
+        }
+
+        _allowExit = true;
+        _stateTimer.Stop();
+        _trayIcon.Visible = false;
+        _trayIcon.Dispose();
+        ExitThread();
     }
 
     private void WireMainFormEvents()
@@ -90,6 +162,7 @@ internal sealed class TrayApp : ApplicationContext
         _mainForm.ShowAllRequested += ShowAll;
         _mainForm.HideAllRequested += HideAll;
         _mainForm.ExitRequested += ExitApplication;
+        _mainForm.RestartElevatedRequested += OnRestartElevatedRequested;
         _mainForm.HiddenToTray += OnHiddenToTray;
         _mainForm.ShowEntryRequested += ShowEntry;
         _mainForm.HideEntryRequested += HideEntry;
@@ -120,6 +193,9 @@ internal sealed class TrayApp : ApplicationContext
         };
         _autoStartTrayItem.Click += OnAutoStartTrayClicked;
 
+        _restartAdminTrayItem = new ToolStripMenuItem(
+            "以管理员身份重启(&E)", null, (_, _) => OnRestartElevatedRequested());
+
         _noticeLevelTrayMenu = new NoticeLevelMenu(() => _settings.Level, OnNoticeLevelSelected);
 
         var exitItem = new ToolStripMenuItem("退出");
@@ -135,6 +211,7 @@ internal sealed class TrayApp : ApplicationContext
             _hideAllTrayItem,
             new ToolStripSeparator(),
             _autoStartTrayItem,
+            _restartAdminTrayItem,
             _noticeLevelTrayMenu,
             new ToolStripSeparator(),
             exitItem
@@ -145,6 +222,11 @@ internal sealed class TrayApp : ApplicationContext
             _autoStartTrayItem.Checked = AutoStart.IsEnabled();
             _showAllTrayItem.Enabled = _entries.Any(entry => entry.State == EntryState.Collected);
             _hideAllTrayItem.Enabled = _entries.Any(entry => entry.State == EntryState.Shown);
+
+            var runningElevated = WindowTools.GetIntegrityLevel(Environment.ProcessId) >= 0x3000;
+            _restartAdminTrayItem.Enabled = !runningElevated;
+            _restartAdminTrayItem.Text = runningElevated ? "已是管理员权限" : "以管理员身份重启(&E)";
+            _mainForm.SetElevationState(runningElevated);
         };
 
         return menu;
@@ -178,6 +260,13 @@ internal sealed class TrayApp : ApplicationContext
             entry.CurrentTitle = WindowTools.GetTitle(entry.Handle);
             entry.Icon.Dispose();
             entry.Icon = WindowTools.GetWindowIcon(entry.Handle, entry.ProcessId);
+
+            // 提权重启是同一次会话的延续：上次隐藏的窗口应保持隐藏，不能当成崩溃遗留去恢复。
+            if (_skipRestoreOnStartup && entry.HiddenByUs)
+            {
+                entry.State = EntryState.Collected;
+                continue;
+            }
 
             if (!entry.HiddenByUs)
             {
@@ -386,10 +475,7 @@ internal sealed class TrayApp : ApplicationContext
             _entries.Remove(entry);
             TrySave("回滚新增条目");
             entry.Icon?.Dispose();
-            ShowWarning(
-                "没能隐藏这个窗口。\n\n" +
-                "可能原因：目标窗口以管理员身份运行，而 SwallowIt 没有管理员权限。\n" +
-                "请尝试以管理员身份启动 SwallowIt 后重试。");
+            ShowHideFailure(entry.Name, processId, rootWindow);
             return;
         }
 
@@ -498,10 +584,7 @@ internal sealed class TrayApp : ApplicationContext
                 return;
             }
 
-            ShowWarning(
-                "没能隐藏这个窗口。\n\n" +
-                "可能原因：目标窗口以管理员身份运行，而 SwallowIt 没有管理员权限。\n" +
-                "请尝试以管理员身份启动 SwallowIt 后重试。");
+            ShowHideFailure(entry.Name, entry.ProcessId, entry.Handle);
             _mainForm.UpdateEntryRow(entry);
             return;
         }
@@ -686,7 +769,12 @@ internal sealed class TrayApp : ApplicationContext
 
         if (failed > 0)
         {
-            ShowWarning($"已收纳 {hidden} 个窗口，还有 {failed} 个无法收纳（可能因为权限不足）。");
+            var elevated = pending.Any(entry => entry.State != EntryState.Collected
+                                                && WindowTools.IsElevationBlocked(entry.ProcessId));
+            var detail = elevated
+                ? "其中部分窗口以管理员身份运行，SwallowIt 权限不足。\n请右键 SwallowIt →「以管理员身份运行」后重试。"
+                : "可能因为目标窗口属于受保护进程或权限不足。";
+            ShowCriticalWarning($"已收纳 {hidden} 个窗口，还有 {failed} 个无法收纳。\n\n{detail}");
         }
         else if (hidden > 0)
         {
@@ -803,6 +891,29 @@ internal sealed class TrayApp : ApplicationContext
 
         _mainForm.SetNoticeLevel(level);
         _noticeLevelTrayMenu.Refresh();
+    }
+
+    private void OnRestartElevatedRequested()
+    {
+        var integrity = WindowTools.GetIntegrityLevel(Environment.ProcessId);
+        if (integrity >= 0x3000)
+        {
+            ShowInfo("SwallowIt 当前已经以管理员权限运行。");
+            return;
+        }
+
+        var confirmed = AppDialog.Confirm(
+            _mainForm.Visible ? _mainForm : null,
+            "重启后 SwallowIt 将获得管理员权限，可以收纳以管理员身份运行的窗口。\n\n" +
+            "已收纳的窗口会保持隐藏，不会弹出。是否继续？",
+            AppTitle,
+            acceptText: "重启并提权",
+            cancelText: "取消");
+
+        if (confirmed)
+        {
+            RequestElevationAndRetry(IntPtr.Zero);
+        }
     }
 
     private void OnAutoStartTrayClicked(object? sender, EventArgs e)
@@ -928,6 +1039,45 @@ internal sealed class TrayApp : ApplicationContext
         _trayIcon.BalloonTipText = text;
         _trayIcon.BalloonTipIcon = icon;
         _trayIcon.ShowBalloonTip(4000);
+    }
+
+    private void ShowHideFailure(string name, int processId, IntPtr window)
+    {
+        AppLog.Write($"隐藏失败「{name}」", new InvalidOperationException($"目标PID={processId}"));
+        _mainForm.SetNotice($"没能隐藏「{name}」，需要管理员权限。", isWarning: true);
+
+        var elevated = WindowTools.IsElevationBlocked(processId);
+        if (!elevated)
+        {
+            ShowMessage(
+                $"没能隐藏「{name}」。\n\n" +
+                "目标窗口可能属于受保护进程，或拒绝被其他程序操作。\n" +
+                "请尝试以管理员身份运行 SwallowIt 后重试。",
+                MessageBoxIcon.Warning);
+            return;
+        }
+
+        var confirmed = AppDialog.Confirm(
+            _mainForm.Visible ? _mainForm : null,
+            $"没能隐藏「{name}」。\n\n" +
+            "原因：目标窗口以管理员身份运行，当前权限不足，Windows 阻止了隐藏操作。\n\n" +
+            "是否请求管理员权限并重启 SwallowIt？重启后会自动重新收纳这个窗口。",
+            AppTitle,
+            acceptText: "提权并重试",
+            cancelText: "取消");
+
+        if (confirmed)
+        {
+            RequestElevationAndRetry(window);
+        }
+    }
+
+    // 关键失败必须让用户看见：不受 noticeLevel=none 影响，弹窗 + 面板状态 + 日志三处同步。
+    private void ShowCriticalWarning(string text)
+    {
+        AppLog.Write("关键操作失败", new InvalidOperationException(text));
+        _mainForm.SetNotice(text, isWarning: true);
+        ShowMessage(text, MessageBoxIcon.Warning);
     }
 
     private void ShowWarning(string text)

@@ -16,3 +16,6 @@ spark-output/
 .screenshot-tmp/
 *.log
 Thumbs.db
+
+# 本地工作记忆
+.workbuddy/

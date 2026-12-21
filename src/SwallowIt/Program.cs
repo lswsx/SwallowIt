@@ -5,8 +5,11 @@ namespace SwallowIt;
 internal static class Program
 {
     private const string SingleInstanceName = @"Local\SwallowIt.SingleInstance";
+    private const string ElevatedArg = "--elevated";
+    private const string RetryHandlePrefix = "--retry-hwnd=";
 
     private static bool _showingError;
+    private static Mutex? _instanceMutex;
 
     [STAThread]
     private static void Main(string[] args)
@@ -17,17 +20,100 @@ internal static class Program
         AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
 
-        using var mutex = new Mutex(initiallyOwned: true, SingleInstanceName, out var isFirstInstance);
+        var elevatedRestart = args.Any(arg =>
+            string.Equals(arg, ElevatedArg, StringComparison.OrdinalIgnoreCase));
+
+        _instanceMutex = new Mutex(initiallyOwned: true, SingleInstanceName, out var isFirstInstance);
+
+        // 提权重启时旧实例正在退出，给它一点时间释放单实例锁，避免误判"已在运行"而自杀。
+        if (!isFirstInstance && elevatedRestart)
+        {
+            for (var attempt = 0; attempt < 50 && !isFirstInstance; attempt++)
+            {
+                _instanceMutex.Dispose();
+                Thread.Sleep(100);
+                _instanceMutex = new Mutex(initiallyOwned: true, SingleInstanceName, out isFirstInstance);
+            }
+        }
+
         if (!isFirstInstance)
         {
             ActivateExistingInstance();
+            _instanceMutex.Dispose();
+            _instanceMutex = null;
             return;
         }
 
         var startHidden = args.Any(arg =>
             string.Equals(arg, "--autostart", StringComparison.OrdinalIgnoreCase));
 
-        Application.Run(new TrayApp(startHidden));
+        var retryHandle = IntPtr.Zero;
+        foreach (var arg in args)
+        {
+            if (arg.StartsWith(RetryHandlePrefix, StringComparison.OrdinalIgnoreCase)
+                && long.TryParse(arg[RetryHandlePrefix.Length..], out var handleValue))
+            {
+                retryHandle = new IntPtr(handleValue);
+                break;
+            }
+        }
+
+        Application.Run(new TrayApp(startHidden, elevatedRestart, retryHandle));
+    }
+
+    // 提权重启：必须先释放单实例锁再启动新进程，否则管理员实例会误判"已在运行"而退出。
+    // 任何启动失败都要重新拿回锁，保证旧实例继续正常工作。
+    public static bool ReleaseAndStartElevated(string arguments)
+    {
+        try
+        {
+            var executable = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(executable) || !File.Exists(executable))
+            {
+                return false;
+            }
+
+            var startInfo = new ProcessStartInfo(executable)
+            {
+                Arguments = arguments,
+                UseShellExecute = true,
+                Verb = "runas",
+                WorkingDirectory = Path.GetDirectoryName(executable) ?? string.Empty
+            };
+
+            _instanceMutex?.ReleaseMutex();
+
+            var process = Process.Start(startInfo);
+            if (process is null)
+            {
+                ReacquireInstanceMutex();
+                return false;
+            }
+
+            return true;
+        }
+        catch (System.ComponentModel.Win32Exception exception) when (exception.NativeErrorCode == 1223)
+        {
+            ReacquireInstanceMutex();
+            return false;
+        }
+        catch (Exception exception)
+        {
+            AppLog.Write("提权重启失败", exception);
+            ReacquireInstanceMutex();
+            return false;
+        }
+    }
+
+    private static void ReacquireInstanceMutex()
+    {
+        _instanceMutex?.Dispose();
+        _instanceMutex = new Mutex(initiallyOwned: true, SingleInstanceName, out var acquired);
+        if (!acquired)
+        {
+            _instanceMutex.Dispose();
+            _instanceMutex = null;
+        }
     }
 
     private static void ActivateExistingInstance()
